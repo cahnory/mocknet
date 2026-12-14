@@ -1,0 +1,64 @@
+{
+  "name": "mocknet",
+  "version": "0.1.0",
+  "description": "System-level HTTP fault-injection proxy: simulate server errors, timeouts and unreachable hosts for any app on the machine, driven by a JSON rules file.",
+  "license": "MIT",
+  "bin": {
+    "mocknet": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "mocknet.schema.json"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json",
+    "./mocknet.schema.json": "./mocknet.schema.json"
+  },
+  "publishConfig": {
+    "bin": {
+      "mocknet": "./dist/index.mjs"
+    },
+    "exports": {
+      ".": "./dist/index.mjs",
+      "./package.json": "./package.json",
+      "./mocknet.schema.json": "./mocknet.schema.json"
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "check": "concurrently --names dead-code,format,lint,types --group \"pnpm check:dead-code\" \"pnpm check:format\" \"pnpm check:lint\" \"pnpm check:types\"",
+    "check:dead-code": "fallow dead-code",
+    "check:format": "oxfmt --check",
+    "check:lint": "oxlint --deny-warnings",
+    "check:types": "tsc --noEmit -p tsconfig.json",
+    "fix": "pnpm concurrently --names dead-code,lint,format -r -m 1 pnpm:fix:dead-code pnpm:fix:lint pnpm:fix:format",
+    "fix:dead-code": "fallow fix --yes --no-create-config",
+    "fix:format": "oxfmt",
+    "fix:lint": "oxlint --fix",
+    "test": "concurrently --names e2e,hijack --group \"pnpm test:e2e\" \"pnpm test:hijack\"",
+    "test:e2e": "node --test \"test/*.test.ts\"",
+    "test:hijack": "node --test test/e2e-hijack.ts",
+    "verify": "pnpm check && pnpm test"
+  },
+  "dependencies": {
+    "jsonc-parser": "^3.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "concurrently": "^10.1.0",
+    "eslint-plugin-perfectionist": "^5.14.0",
+    "fallow": "^3.53.0",
+    "oxfmt": "^0.72.0",
+    "oxlint": "^1.87.0",
+    "tsdown": "^0.23.10",
+    "typescript": "~5.9.3"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "packageManager": "pnpm@12.4.2"
+}

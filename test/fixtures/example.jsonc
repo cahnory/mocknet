@@ -1,0 +1,49 @@
+{
+  // Example config exercising the full feature set: transparent host
+  // rewrite, rules with respond/fail/sequence actions, and named profiles
+  // switched via activeProfile. Used by the e2e profile tests.
+  // Editor validation: mocknet.schema.json (shipped at the package root).
+
+  // Every request to the source host is forwarded to the target host (SNI +
+  // Host header rewritten, path preserved) in EVERY profile. Rules match
+  // against the ORIGINAL url, so rules scoped to the source host never affect
+  // direct traffic to the target host.
+  "rewrite": {
+    "local-app.example.test": "app.example.test",
+  },
+
+  "rules": {
+    // "**" (no slash) also matches the bare cookieless HEAD probe.
+    "api-502": {
+      "path": "*://local-app.example.test/api/v1**",
+      "action": { "type": "respond", "status": 502, "body": "mocknet: bad gateway" },
+    },
+    "api-blackhole": {
+      "path": "*://local-app.example.test/api/v1**",
+      "action": { "type": "fail", "mode": "timeout", "timeout_ms": 30000 },
+    },
+    "api-conflict": {
+      "path": "*://local-app.example.test/api/v1/**",
+      "method": ["POST"],
+      "action": { "type": "respond", "status": 409 },
+    },
+    "api-fail-once": {
+      "path": "*://local-app.example.test/api/v1/**",
+      "method": ["POST"],
+      "sequence": [
+        { "type": "fail", "mode": "timeout", "timeout_ms": 30000 },
+        { "type": "passthrough" },
+      ],
+    },
+  },
+
+  "profiles": {
+    "online": { "rules": [] },
+    "err-502": { "rules": ["api-502"] },
+    "blackhole": { "rules": ["api-blackhole"] },
+    "conflict": { "rules": ["api-conflict"] },
+    "fail-once": { "rules": ["api-fail-once"] },
+  },
+
+  "activeProfile": "online",
+}

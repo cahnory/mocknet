@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mocknet.local/mocknet.schema.json",
+  "title": "mocknet config (.json/.jsonc)",
+  "type": "object",
+  "properties": {
+    "$schema": { "type": "string" },
+    "upstream": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "Pin the real IP[:port] for a hostname (also allows fake hosts). Keys are TARGET hosts, i.e. after any rewrite."
+    },
+    "rewrite": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "original host -> target host[:port]. Every request to an original host is transparently forwarded to its target (SNI + Host header rewritten, path preserved) in EVERY profile. Rules still match against the original URL. Rewrite keys are hijacked via /etc/hosts too."
+    },
+    "rules": {
+      "description": "Array of rules (legacy) OR object mapping rule name -> rule.",
+      "oneOf": [
+        { "type": "array", "items": { "$ref": "#/$defs/rule" } },
+        { "type": "object", "additionalProperties": { "$ref": "#/$defs/rule" } }
+      ]
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/profile" }
+    },
+    "activeProfile": {
+      "type": "string",
+      "description": "Name of the profile in 'profiles' that is live. Edit to switch; the running proxy hot-reloads."
+    }
+  },
+  "required": ["rules"],
+  "$defs": {
+    "rule": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Optional in array form (default: rule#N). Required as key in object form."
+        },
+        "path": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          ],
+          "description": "Glob against the full URL. '**' crosses segments, '*' stays in one. '~' prefix = raw regex. Missing scheme matches http+https."
+        },
+        "method": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          ],
+          "description": "HTTP methods to match (default: all)."
+        },
+        "action": { "$ref": "#/$defs/action" },
+        "sequence": { "$ref": "#/$defs/sequence" }
+      },
+      "required": ["path"],
+      "anyOf": [{ "required": ["action"] }, { "required": ["sequence"] }]
+    },
+    "action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "respond" },
+            "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+            "body": { "type": "string" },
+            "json": {},
+            "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+            "retry_after": { "type": "number", "minimum": 0 }
+          },
+          "required": ["type", "status"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "fail" },
+            "mode": {
+              "enum": ["connection_refused", "timeout", "connection_reset", "dns_failure"]
+            },
+            "timeout_ms": { "type": "number", "minimum": 0 }
+          },
+          "required": ["type"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "passthrough" },
+            "latency_ms": { "type": "number", "minimum": 0 },
+            "jitter_ms": { "type": "number", "minimum": 0 },
+            "drop_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+            "bandwidth_kbps": { "type": "number", "minimum": 0 }
+          },
+          "required": ["type"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "sequence" },
+            "steps": { "type": "array", "items": { "$ref": "#/$defs/action" }, "minItems": 1 }
+          },
+          "required": ["type", "steps"]
+        },
+        {
+          "type": "object",
+          "properties": { "status": { "type": "integer" } },
+          "required": ["status"],
+          "description": "Shorthand for respond"
+        },
+        {
+          "type": "object",
+          "properties": { "unreachable": { "const": true } },
+          "required": ["unreachable"],
+          "description": "Shorthand for fail/connection_refused"
+        }
+      ]
+    },
+    "sequence": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/action" },
+      "minItems": 1,
+      "description": "Shorthand for {type:'sequence', steps:[...]} — cycles one step per request."
+    },
+    "profile": {
+      "type": "object",
+      "properties": {
+        "rules": {
+          "oneOf": [
+            { "const": "*", "description": "All rules, in definition order." },
+            { "type": "string", "description": "A single rule name." },
+            {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Ordered rule names; first match wins. Empty = pure passthrough."
+            }
+          ]
+        }
+      },
+      "required": ["rules"]
+    }
+  }
+}

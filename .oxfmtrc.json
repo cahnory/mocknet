@@ -1,0 +1,7 @@
+{
+  "ignorePatterns": ["**/dist/**"],
+  "sortImports": {
+    "sortSideEffects": false
+  },
+  "trailingComma": "all"
+}

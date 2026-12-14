@@ -1,0 +1,289 @@
+# mocknet
+
+System-level HTTP fault-injection proxy: simulate server errors, timeouts and
+unreachable hosts for **any app on your machine**, driven by a JSON rules file.
+Certificates generated in pure JS. Runs **unbuilded**:
+Node >= 22.18 strips the types at load time (native type stripping), no
+compile step needed.
+
+## How it works (hijack mode)
+
+1. Reads the hostnames targeted by your rules.
+2. Resolves their real IPs (`dns.resolve4`, bypasses `/etc/hosts`).
+3. Adds `127.0.0.1 <host>` lines to `/etc/hosts` between markers (needs `sudo`).
+4. Listens on `127.0.0.1:80` and `:443`. HTTPS is MITM-ed: SNI reveals the
+   target host, and the connection is re-signed with a local CA
+   (`~/.mocknet/ca.crt`).
+5. Each request is matched against the rules. First match wins; no match =
+   untouched passthrough to the real server.
+6. On Ctrl-C (SIGINT/SIGTERM) the `/etc/hosts` block is removed.
+
+Because the hostname is hijacked at the OS level, apps that hardcode URLs and
+ignore proxy settings are affected too.
+
+## Quick start
+
+```bash
+node src/index.ts init -o faults.json   # write a sample config
+node src/index.ts cert                  # where the CA is + how to trust it
+sudo security add-trusted-cert -d -r trustRoot \
+     -k /Library/Keychains/System.keychain ~/.mocknet/ca.crt   # macOS, once
+sudo node src/index.ts run -c faults.json
+```
+
+Then use the app you want to test normally. Every request to a targeted host
+passes through your rules. `mocknet restore` cleans `/etc/hosts` if anything
+ever goes wrong.
+
+## Commands
+
+```
+mocknet run    -c faults.json [--no-hijack] [--listen PORT] [--tls-listen PORT]
+                  [--dry-run] [--quiet] [--hosts-file PATH] [--ca-dir PATH]
+                  [--profile NAME] [--log-file PATH] [--max-log-size SIZE]
+mocknet check  -c faults.json [--profile NAME] <METHOD> <URL>   # which rule matches?
+mocknet restore [--hosts-file PATH]             # clean /etc/hosts
+mocknet init   [-o faults.json]                # sample config
+mocknet cert   [--ca-dir PATH]                 # CA location + trust help
+```
+
+- `--dry-run` validates the config and prints the active rules, then exits.
+- `--no-hijack --listen 8080` runs an explicit proxy instead:
+  `curl -x http://127.0.0.1:8080 https://host/path` (CONNECT is MITM-ed).
+- The config file is hot-reloaded on change (poll + `fs.watch`, debounced);
+  no restart needed. Edit it via temp-file + `mv` so the proxy never reads a
+  half-written file. With profiles, editing `activeProfile` is the switch.
+- The terminal shows only config/lifecycle logs: startup, active rules,
+  reloads, listening ports, warnings. Per-request lines (`-- no match`,
+  `-> MATCH`, action details, `rewrite`, `CONNECT`) go to the request log
+  file — see "Logging" below.
+
+## Config format
+
+Config files may be `.json` **or `.jsonc`** (comments and trailing commas are
+stripped before parsing). `mocknet.schema.json` (referenced via `$schema`)
+provides editor validation/autocomplete for both forms.
+
+`rules` is an object mapping a **rule name** to a rule (a legacy array of
+rules also works, with optional `name` fields). On top of that, `profiles`
+map a **profile name** to an ordered list of rule names, and
+`activeProfile` selects which profile is live:
+
+```jsonc
+{
+  // optional: pin the real IP (and port) for a hostname; also lets you
+  // target hosts that don't really exist. Keys are TARGET hosts, i.e.
+  // after any rewrite below.
+  "upstream": { "example.test": "10.0.0.5", "other.test": "127.0.0.1:9000" },
+
+  // optional: transparent host rewrite. Every request to an original host
+  // is forwarded to its target — SNI and Host header rewritten, path
+  // preserved — in EVERY profile (even rule-less ones). Rules still match
+  // against the ORIGINAL url, so rules scoped to the original host never
+  // affect direct traffic to the target. Rewrite keys are hijacked in
+  // /etc/hosts like rule hosts. The target may carry a port.
+  "rewrite": { "local-app.example.test": "app.example.test" },
+
+  "rules": {
+    "api-500": {
+      "path": ["http://www.someserver.com/api/**/*"],
+      "action": { "type": "respond", "status": 500, "json": { "error": "injected" } },
+    },
+    "google-put-post": {
+      "path": ["http://www.google.com/**/*", "http://www.google.fr/**/*"],
+      "method": ["PUT", "POST"],
+      "action": { "status": 503, "retry_after": 30 },
+    },
+    "unreachable": {
+      "path": "https://www.foobar.fr/**/*",
+      "method": "GET",
+      "action": { "type": "fail", "mode": "timeout", "timeout_ms": 30000 },
+    },
+    "slow-cdn": {
+      "path": "https://cdn.example.net/**/*",
+      "action": {
+        "type": "passthrough",
+        "latency_ms": 2000,
+        "jitter_ms": 500,
+        "drop_rate": 0.1,
+        "bandwidth_kbps": 64,
+      },
+    },
+    "flaky-then-ok": {
+      "path": "https://api.example.org/v2/payments",
+      "method": "POST",
+      "sequence": [
+        { "type": "fail", "mode": "timeout" },
+        { "status": 503, "retry_after": 1 },
+        { "type": "passthrough" },
+      ],
+    },
+  },
+
+  // A profile = ordered list of rule names ("*" = every rule, in definition
+  // order; [] = no rules, i.e. pure passthrough). Within a profile, rules
+  // are evaluated in list order; first match wins.
+  "profiles": {
+    "api-errors": { "rules": ["api-500", "flaky-then-ok"] },
+    "offline": { "rules": ["unreachable"] },
+    "everything": { "rules": "*" },
+    "online": { "rules": [] },
+  },
+
+  // Switching profiles = editing this one field. The running proxy
+  // hot-reloads the file (see below). Write via temp-file + rename so the
+  // proxy never parses a half-written file.
+  "activeProfile": "online",
+}
+```
+
+### Profiles and live switching
+
+- The running proxy watches the config file (stat polling **and**
+  `fs.watch` on its directory, debounced 150 ms) and swaps the active rules
+  in memory on every change — no restart, no re-hijack. Switching applies
+  from the next HTTP request on, even on existing keep-alive connections.
+- An invalid file (bad JSON, unknown rule name in a profile, missing
+  `activeProfile`, ...) is rejected with a warning and the **previous**
+  config stays active.
+- `/etc/hosts` hijack entries are computed from the hosts of **all rules of
+  all profiles** plus every `rewrite` key at startup, so any profile can be
+  activated without restarting the proxy. Keep the targeted host the same
+  across profiles.
+
+### Host rewrite
+
+`"rewrite": { "original.host": "target.host[:port]" }` makes the proxy
+transparently forward every request to `original.host` to `target.host` —
+SNI and `Host` header rewritten, path preserved. This applies in **every**
+profile, including rule-less ones, which makes it ideal for pointing a dev
+build at a fake hostname while still reaching the real server. Rules match
+against the **original** URL, so scoping rules to `original.host` never
+affects direct traffic to `target.host`. `upstream` pins are keyed by the
+**target** host. Rewrite keys are hijacked in `/etc/hosts` just like rule
+hosts.
+
+- `mocknet check -c faults.json [--profile NAME] <METHOD> <URL>` shows
+  which rule fires — use `--profile` to try another profile without editing
+  the file. `run --profile NAME` does the same as a one-shot override.
+- With no `profiles`/`activeProfile` at all, every rule is active in
+  definition order (same as the legacy array format).
+
+### Testing one app without touching the rest of the machine
+
+Hijack mode redirects **every** app on the machine. To affect only the app
+under test, run the explicit proxy instead and point just that app at it:
+
+```bash
+node src/index.ts run -c faults.json --no-hijack --listen 8080 --tls-listen 8443
+# in the test app: proxy URL http://127.0.0.1:8080 (trust ~/.mocknet/ca.crt once)
+# prod app keeps its direct connection; /etc/hosts is never edited
+```
+
+The [config format](#config-format) section above shows a full example:
+rewrite + rules + profiles + `activeProfile` as a test matrix.
+
+### Logging
+
+Two channels, so the terminal stays readable:
+
+- **Terminal (stderr/stdout)**: config and lifecycle only — rules loaded,
+  rewrites configured, hot reloads (`reloaded config ...`), listening ports,
+  `/etc/hosts` hijack, warnings and errors. `--quiet` silences the stderr part.
+- **Request log (file)**: every per-request line — `-- no match`,
+  `-> MATCH rule-name METHOD url`, sequence steps, `responded`, `failing`,
+  `passthrough: ...`, `rewrite a -> b`, `CONNECT ...`.
+
+```
+mocknet run -c faults.json --log-file /tmp/fp-requests.log --max-log-size 5M
+```
+
+- Default destination: `<ca-dir>/mocknet.log` (i.e. `~/.mocknet/mocknet.log`
+  unless `--ca-dir` moves it).
+- `--log-file -` sends request logs to stderr instead (the old all-on-terminal
+  behavior); `--log-file off` disables them entirely.
+- The file is size-capped: when it reaches `--max-log-size` (default `10M`;
+  accepts `512K`, `10M`, `1G` or raw bytes), it is rotated to `<file>.1`
+  (one previous generation kept, so disk use stays under ~2x the cap) and a
+  fresh file is started. A rotation notice is printed on the terminal.
+- Watch it live with `tail -f ~/.mocknet/mocknet.log`.
+
+### Matching
+
+- `path`: string or array. Glob where `**` crosses segments and `*` stays in
+  one (`http://h/api/**/*` matches `/api/x`, `/api/v1/users`; `/a/**/b` also
+  matches `/a/b`). Prefix `~` for a raw regex. Missing scheme matches both
+  `http://` and `https://`; `*://` matches any scheme.
+- `method`: string or array, uppercase.
+- Rules are evaluated in order; **first match wins**.
+- `mocknet check -c faults.json POST https://host/path` prints which rule
+  would fire.
+
+### Actions
+
+| type          | options                                                                                                    | effect                                                |
+| ------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `respond`     | `status` (100-599), `body` or `json`, `headers`, `retry_after`                                             | synthesize an HTTP response, never contact the server |
+| `fail`        | `mode`: `connection_refused`, `timeout` (+ `timeout_ms`, default 30000), `connection_reset`, `dns_failure` | simulate network failure at that layer                |
+| `passthrough` | `latency_ms`, `jitter_ms`, `drop_rate` (0-1), `bandwidth_kbps`                                             | forward for real, with degraded network               |
+| `sequence`    | `steps`: array of the above (also usable as rule-level `sequence` shorthand)                               | cycle through the steps, one per request              |
+
+Shorthands: `{"status": 503}` is `respond`; `{"unreachable": true}` is
+`fail/connection_refused`. Unknown keys make config loading fail with the
+offending rule number, so typos don't silently do nothing.
+
+## Limitations
+
+- **HTTPS requires the CA to be trusted.** Apps with certificate pinning will
+  still fail; that is the expected behavior for a fault-injection test.
+- The upstream connection ignores TLS verification by default
+  (`--strict-upstream-tls` to enable it) since the tool is for testing.
+- Ports other than 80/443 to a hijacked host reach the proxy only if it can
+  bind them; in practice target API traffic (80/443).
+- Only HTTP/1.x is parsed; HTTP/2/gRPC/WebSocket traffic is not fault-injected
+  (it fails the TLS MITM check the same way pinning does).
+- Removing the CA trust after testing is up to you
+  (`security remove-trusted-cert ~/.mocknet/ca.crt`).
+
+## Tests
+
+Tests use the built-in Node.js test runner (`node --test`), one file per
+suite under `test/*.test.ts`:
+
+```bash
+pnpm test:e2e                      # e2e suites only (test/*.test.ts, parallel), no root needed
+sudo pnpm test                     # everything: test:e2e + test:hijack (concurrently)
+                                   # hijack FAILS without root (it edits /etc/hosts)
+sudo pnpm test:hijack              # hijack suite only: node --test test/e2e-hijack.ts
+node --test test/e2e.test.ts       # a single suite
+node --test --test-name-pattern=sequence test/e2e.test.ts   # filter by name
+```
+
+- `e2e.test.ts` — HTTP: matching, respond/fail modes, latency, sequence
+- `e2e-tls.test.ts` — HTTPS MITM: SNI routing, respond, passthrough, fail
+- `e2e-connect.test.ts` — CONNECT explicit-proxy MITM + hosts hijack/restore units
+- `e2e-profiles.test.ts` — profiles format: activeProfile, hot reload, --profile
+- `e2e-rewrite.test.ts` — host rewrite over TLS MITM + hot reload
+- `e2e-logging.test.ts` — split request log: file vs terminal, rotation, legacy `-`
+
+(The e2e suites use `127.0.0.1` with ephemeral ports, so they run anywhere and
+in parallel; only `e2e-hijack.ts` needs root and the privileged ports 80/443.)
+
+Type-checking (dev dependencies only, never needed at runtime):
+
+```bash
+npm run check    # tsc --noEmit
+```
+
+## Install
+
+Any of:
+
+```bash
+npm i -g .            # from this directory, gives you a `mocknet` command
+# or just:
+alias mocknet="node /path/to/mocknet/src/index.ts"
+```
+
+Requires Node >= 22.18 (or >= 23.6) for native type stripping — no build step.
+Run the proxy itself with `sudo` when using hijack mode.
