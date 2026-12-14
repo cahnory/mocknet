@@ -71,6 +71,10 @@ map a **profile name** to an ordered list of rule names, and
 
 ```jsonc
 {
+  // Editor validation/autocomplete via the shipped schema (this is what
+  // `mocknet init` writes; path relative to the config file):
+  "$schema": "./mocknet.schema.json",
+
   // optional: pin the real IP (and port) for a hostname; also lets you
   // target hosts that don't really exist. Keys are TARGET hosts, i.e.
   // after any rewrite below.
