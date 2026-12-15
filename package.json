@@ -2,7 +2,14 @@
   "name": "mocknet",
   "version": "0.1.0",
   "description": "System-level HTTP fault-injection proxy: simulate server errors, timeouts and unreachable hosts for any app on the machine, driven by a JSON rules file.",
+  "bugs": {
+    "url": "https://github.com/cahnory/mocknet/issues"
+  },
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cahnory/mocknet.git"
+  },
   "bin": {
     "mocknet": "./src/index.ts"
   },

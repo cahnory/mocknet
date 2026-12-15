@@ -2,9 +2,10 @@
 
 System-level HTTP fault-injection proxy: simulate server errors, timeouts and
 unreachable hosts for **any app on your machine**, driven by a JSON rules file.
-Certificates generated in pure JS. Runs **unbuilded**:
-Node >= 22.18 strips the types at load time (native type stripping), no
-compile step needed.
+Certificates generated in pure JS, no native dependencies.
+
+Requires **Node >= 24.11** for the published package. Running from source
+needs only Node >= 22.18: type stripping is native, no compile step.
 
 ## How it works (hijack mode)
 
@@ -23,12 +24,14 @@ ignore proxy settings are affected too.
 
 ## Quick start
 
+After `npm install -g mocknet` (see [Install](#install)):
+
 ```bash
-node src/index.ts init -o faults.json   # write a sample config
-node src/index.ts cert                  # where the CA is + how to trust it
+mocknet init -o faults.json   # write a sample config
+mocknet cert                   # where the CA is + how to trust it
 sudo security add-trusted-cert -d -r trustRoot \
      -k /Library/Keychains/System.keychain ~/.mocknet/ca.crt   # macOS, once
-sudo node src/index.ts run -c faults.json
+sudo mocknet run -c faults.json
 ```
 
 Then use the app you want to test normally. Every request to a targeted host
@@ -179,7 +182,7 @@ Hijack mode redirects **every** app on the machine. To affect only the app
 under test, run the explicit proxy instead and point just that app at it:
 
 ```bash
-node src/index.ts run -c faults.json --no-hijack --listen 8080 --tls-listen 8443
+mocknet run -c faults.json --no-hijack --listen 8080 --tls-listen 8443
 # in the test app: proxy URL http://127.0.0.1:8080 (trust ~/.mocknet/ca.crt once)
 # prod app keeps its direct connection; /etc/hosts is never edited
 ```
@@ -281,13 +284,19 @@ npm run check    # tsc --noEmit
 
 ## Install
 
-Any of:
-
 ```bash
-npm i -g .            # from this directory, gives you a `mocknet` command
-# or just:
-alias mocknet="node /path/to/mocknet/src/index.ts"
+npm install -g mocknet     # provides the `mocknet` command
+# or run it without installing:
+npx mocknet --help
 ```
 
-Requires Node >= 22.18 (or >= 23.6) for native type stripping — no build step.
-Run the proxy itself with `sudo` when using hijack mode.
+Requires Node >= 24.11. Run the proxy itself with `sudo` when using hijack
+mode (it edits `/etc/hosts` and binds ports 80/443).
+
+### From source
+
+```bash
+git clone git@github.com:cahnory/mocknet.git
+cd mocknet && pnpm install
+node src/index.ts --help   # Node >= 22.18 runs the TypeScript directly
+```
