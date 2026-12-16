@@ -357,7 +357,7 @@ export async function main(): Promise<void> {
         process.stdout.write("request log: disabled\n");
       }
       const hijack = !opts.noHijack && !opts.listen;
-      const targets = configHosts(cfg);
+      let targets = configHosts(cfg);
 
       if (hijack && process.getuid && process.getuid() !== 0) {
         warn("not running as root: cannot edit /etc/hosts or bind ports 80/443.");
@@ -426,6 +426,34 @@ export async function main(): Promise<void> {
           proxy.cfg = fresh;
           proxy.resolver.upstream = fresh.upstream;
           proxy.resolver.cache.clear();
+          // Keep the /etc/hosts hijack in sync with the reloaded config.
+          // allHosts already unions every rule of every profile, so switching
+          // activeProfile alone never changes it — but adding/removing rules
+          // or rewrite entries does, and those hosts must be (un)hijacked live.
+          if (proxy.opts.hijack) {
+            const freshTargets = configHosts(fresh);
+            const added = freshTargets.filter((h) => !targets.includes(h));
+            const removed = targets.filter((h) => !freshTargets.includes(h));
+            if (added.length || removed.length) {
+              targets = freshTargets;
+              try {
+                if (freshTargets.length) {
+                  installHostsBlock(freshTargets, hostsFile);
+                } else {
+                  restoreHostsFile(hostsFile);
+                }
+                const delta = [
+                  ...(added.length ? [`+${added.join(",")}`] : []),
+                  ...(removed.length ? [`-${removed.join(",")}`] : []),
+                ].join(" ");
+                process.stdout.write(
+                  `[mocknet] hijack updated in ${hostsFile}: ${delta} (${freshTargets.length} host(s): ${freshTargets.join(", ")})\n`,
+                );
+              } catch (e) {
+                warn(`could not update ${hostsFile}: ${(e as Error).message}`);
+              }
+            }
+          }
           process.stdout.write(
             `[mocknet] reloaded config` +
               (fresh.profile

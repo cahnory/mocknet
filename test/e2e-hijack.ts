@@ -48,7 +48,7 @@ describe("hijack mode on the real /etc/hosts", () => {
     // 127.0.0.2 is not bindable everywhere, so the upstreams live on 127.0.0.1
     // with ephemeral ports; the upstream pins carry the ports. Two hostnames are
     // used because a pin is per-host (http and https upstreams differ).
-    const writeCfg = (withDeadRule: boolean): void => {
+    const writeCfg = (withDeadRule: boolean, withExtraHost = false): void => {
       const tmp = cfgPath + ".tmp";
       fs.writeFileSync(
         tmp,
@@ -71,6 +71,15 @@ describe("hijack mode on the real /etc/hosts", () => {
                       action: { mode: "connection_refused", type: "fail" },
                       name: "dead",
                       path: "*://example.test/dead",
+                    },
+                  ]
+                : []),
+              ...(withExtraHost
+                ? [
+                    {
+                      action: { body: "extra", status: 500 },
+                      name: "extra-500",
+                      path: "*://extra.test/api/**/*",
                     },
                   ]
                 : []),
@@ -156,6 +165,28 @@ describe("hijack mode on the real /etc/hosts", () => {
       writeCfg(true);
       await waitForOutput(proxy, /reloaded config \(3 rules\)/);
       await assert.rejects(reqP(http, { host: "example.test", path: "/dead", port: 80 }));
+    });
+
+    test("hot reload hijacks a newly added host in /etc/hosts", async () => {
+      writeCfg(true, true);
+      await waitForOutput(proxy, /reloaded config \(4 rules\)/);
+      await waitForOutput(proxy, /hijack updated in \/etc\/hosts: \+extra\.test/);
+      const hostsDuring = fs.readFileSync("/etc/hosts", "utf8");
+      assert.match(hostsDuring, /127\.0\.0\.1\textra\.test/, hostsDuring);
+      // and the new host actually reaches the proxy through the hijack
+      const r = await reqP(http, { host: "extra.test", path: "/api/x", port: 80 });
+      assert.equal(r.status, 500, JSON.stringify(r));
+      assert.equal(r.body, "extra");
+    });
+
+    test("hot reload unhijacks a host whose rule was removed", async () => {
+      writeCfg(false);
+      await waitForOutput(proxy, /reloaded config \(2 rules\)/);
+      await waitForOutput(proxy, /hijack updated in \/etc\/hosts: -extra\.test/);
+      const hostsDuring = fs.readFileSync("/etc/hosts", "utf8");
+      assert.doesNotMatch(hostsDuring, /127\.0\.0\.1\textra\.test/, hostsDuring);
+      // example.test must still be hijacked
+      assert.match(hostsDuring, /127\.0\.0\.1\texample\.test/, hostsDuring);
     });
 
     test("/etc/hosts restored on SIGINT", async () => {
