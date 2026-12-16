@@ -63,9 +63,12 @@ Actions in rules:
   {"type":"respond","status":500,"body":"boom","headers":{},"retry_after":30}
   {"type":"fail","mode":"connection_refused|timeout|connection_reset|dns_failure","timeout_ms":30000}
   {"type":"passthrough","latency_ms":2000,"jitter_ms":500,"drop_rate":0.1,"bandwidth_kbps":64}
+  {"type":"modify","set":{"$..codeTabEnabled":false}}  real response, patched JSON field
   {"type":"sequence","steps":[...]}                    cycles through steps per request
 
-Shorthands: {"status":503} => respond; {"unreachable":true} => fail/connection_refused.
+Shorthands: {"status":503} => respond; {"unreachable":true} => fail/connection_refused;
+{"modify":{...}} => modify. set keys are JSONPath (RFC 9535 subset): $.a.b, $['a'],
+$[0]/$[-1], $[*]/$.*, $..name (slices/filters unsupported).
 Rules are evaluated in order; first match wins; no match = untouched passthrough.
 `.trim() + "\n",
   );
@@ -98,6 +101,14 @@ function sampleConfig(): RawConfig {
           { retry_after: 1, status: 503, type: "respond" },
           { type: "passthrough" },
         ],
+      },
+      // Forward for real, but flip codeTabEnabled to false inside any JSON
+      // response (tRPC batches/streams included, hence "$.." = any depth).
+      // Only existing members are replaced; non-JSON bodies pass through.
+      "flip-a-field": {
+        action: { set: { "$..codeTabEnabled": false }, type: "modify" },
+        method: "GET",
+        path: "https://api.example.org/**/*",
       },
       "foobar-unreachable": {
         action: { mode: "timeout", timeout_ms: 15000, type: "fail" },

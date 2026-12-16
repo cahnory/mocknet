@@ -228,16 +228,67 @@ mocknet run -c faults.json --log-file /tmp/fp-requests.log --max-log-size 5M
 
 ### Actions
 
-| type          | options                                                                                                    | effect                                                |
-| ------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `respond`     | `status` (100-599), `body` or `json`, `headers`, `retry_after`                                             | synthesize an HTTP response, never contact the server |
-| `fail`        | `mode`: `connection_refused`, `timeout` (+ `timeout_ms`, default 30000), `connection_reset`, `dns_failure` | simulate network failure at that layer                |
-| `passthrough` | `latency_ms`, `jitter_ms`, `drop_rate` (0-1), `bandwidth_kbps`                                             | forward for real, with degraded network               |
-| `sequence`    | `steps`: array of the above (also usable as rule-level `sequence` shorthand)                               | cycle through the steps, one per request              |
+| type          | options                                                                                                    | effect                                                       |
+| ------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `respond`     | `status` (100-599), `body` or `json`, `headers`, `retry_after`                                             | synthesize an HTTP response, never contact the server        |
+| `fail`        | `mode`: `connection_refused`, `timeout` (+ `timeout_ms`, default 30000), `connection_reset`, `dns_failure` | simulate network failure at that layer                       |
+| `passthrough` | `latency_ms`, `jitter_ms`, `drop_rate` (0-1), `bandwidth_kbps`                                             | forward for real, with degraded network                      |
+| `modify`      | `set` (JSONPath → value), plus the `passthrough` knobs                                                     | forward for real, then patch properties in the JSON response |
+| `sequence`    | `steps`: array of the above (also usable as rule-level `sequence` shorthand)                               | cycle through the steps, one per request                     |
 
 Shorthands: `{"status": 503}` is `respond`; `{"unreachable": true}` is
-`fail/connection_refused`. Unknown keys make config loading fail with the
-offending rule number, so typos don't silently do nothing.
+`fail/connection_refused`; `{"modify": {...}}` is `modify`. Unknown keys make
+config loading fail with the offending rule number, so typos don't silently
+do nothing.
+
+### Modifying properties in real responses (`modify`)
+
+`modify` proxies the request to the real server like `passthrough`, but buffers
+the response and replaces properties inside it — the one thing `respond` can't
+do, since a fixed body can't follow the real server. Use it to flip a single
+field (e.g. `codeTabEnabled`) inside an otherwise genuine response:
+
+```jsonc
+"settings-code-off": {
+  "path": "*://local-chat.mistral.ai/api/trpc/**settings.get**",
+  "method": "GET",
+  "action": {
+    "type": "modify",
+    // tRPC batches several procedures in one reply (an array, or a stream of
+    // JSON lines with httpBatchStreamLink), so target the field at any depth:
+    "set": { "$..codeTabEnabled": false },
+  },
+},
+```
+
+`set` maps a **JSONPath** to the new value (any JSON value). Keys use a subset of
+[RFC 9535](https://www.rfc-editor.org/rfc/rfc9535.html), parsed internally (no
+dependency):
+
+- `$.result.data.codeTabEnabled` — child members (dot shorthand)
+- `$['result']["data"]` — bracketed, quoted names
+- `$[0].result` / `$[-1]` — array index (negative = from the end)
+- `$[*]` / `$.result.*` — wildcard: every element of an array / every value of an object
+- `$..codeTabEnabled` — recursive descent: that member at any depth
+
+Slices (`$[1:3]`) and filters (`$[?(...)]`) are rejected at config load.
+
+Semantics and edge cases:
+
+- Paths are **queries**: only nodes that exist are replaced, and matches are
+  counted in the request log — a wildcard can't inject a field into unrelated
+  parts of a batched response. (`"$"` alone replaces the whole document.)
+- The body is patched when it parses as one JSON document **or** as
+  newline-delimited JSON (each line patched independently) — that covers tRPC
+  batch arrays and `httpBatchStreamLink` streams. Anything else (HTML, images,
+  undecodable bodies) is forwarded byte-for-byte unchanged.
+- `content-encoding` (gzip/deflate/br) is decoded before patching and the reply
+  is sent identity-encoded with a corrected `content-length`; an
+  `x-mocknet-modified: <n>` header reports how many leaves changed.
+- Bodies larger than 10 MiB (and `204`/`304`/`HEAD` responses) are never
+  buffered — they stream through untouched.
+- Request-side knobs (`latency_ms`, `jitter_ms`, `drop_rate`,
+  `bandwidth_kbps`) work as in `passthrough` and combine with `set`.
 
 ## Limitations
 

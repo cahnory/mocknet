@@ -7,15 +7,19 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
+import { Readable } from "node:stream";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
 import type { SecureContext, TLSSocket } from "node:tls";
+import zlib from "node:zlib";
 
 import { CertAuthority } from "./cert.ts";
-import type { Config, PassthroughAction, StepAction } from "./config.ts";
+import type { Config, ModifyAction, PassthroughAction, StepAction } from "./config.ts";
 import { Resolver } from "./dns.ts";
 import { log, reqLog, warn } from "./log.ts";
 import { matchRule } from "./match.ts";
+import type { Edit } from "./modify.ts";
+import { patchBody } from "./modify.ts";
 
 /* ------------------------------------------------------------------ */
 /* Proxy core                                                          */
@@ -38,6 +42,10 @@ const HOP_HEADERS = [
 // decode_error (alert 50) with some clients (BoringSSL builds, older
 // Electron), surfacing as ERR_SSL_PROTOCOL_ERROR.
 const GROUPS = "X25519:prime256v1:secp384r1";
+
+// Bodies larger than this are never buffered for "modify" (they stream through
+// untouched), so a rule cannot make the proxy swallow a huge download.
+const MAX_MODIFY_BYTES = 10 * 1024 * 1024; // 10 MiB
 
 interface ProxyOpts {
   caDir: string;
@@ -241,19 +249,20 @@ export class MockNet {
         }
         return;
       }
-      case "passthrough": {
+      case "passthrough":
+      case "modify": {
         let delay = action.latency_ms || 0;
         if (action.jitter_ms) {
           delay += Math.floor(Math.random() * action.jitter_ms);
         }
         if (action.drop_rate && Math.random() < action.drop_rate) {
-          reqLog(`   passthrough: random drop (rate ${action.drop_rate})`);
+          reqLog(`   ${action.type}: random drop (rate ${action.drop_rate})`);
           req.resume();
           res.socket?.destroy();
           return;
         }
         if (delay) {
-          reqLog(`   passthrough: delaying ${delay}ms`);
+          reqLog(`   ${action.type}: delaying ${delay}ms`);
           const t = setTimeout(() => {
             void this.passthrough(req, res, proto, host, urlPath, action);
           }, delay);
@@ -273,7 +282,7 @@ export class MockNet {
     proto: string,
     hostHeader: string,
     urlPath: string,
-    action: Partial<PassthroughAction>,
+    action: Partial<Omit<PassthroughAction, "type">> & Partial<Pick<ModifyAction, "edits">>,
   ): Promise<void> {
     const hostname = (hostHeader.split(":")[0] ?? "").toLowerCase();
     let port = Number(hostHeader.split(":")[1]) || (proto === "https" ? 443 : 80);
@@ -336,6 +345,13 @@ export class MockNet {
           delete h[k];
         }
       }
+      // "modify": buffer the response and patch its JSON body instead of piping
+      const cl = Number(h["content-length"] ?? NaN);
+      const noBody = req.method === "HEAD" || ures.statusCode === 204 || ures.statusCode === 304;
+      if (action.edits && !noBody && (Number.isNaN(cl) || cl <= MAX_MODIFY_BYTES)) {
+        this.respondModified(res, ures, h, action.edits, action.bandwidth_kbps ?? null);
+        return;
+      }
       res.writeHead(ures.statusCode ?? 502, h);
       if (action.bandwidth_kbps) {
         this.throttle(ures, res, action.bandwidth_kbps);
@@ -356,6 +372,70 @@ export class MockNet {
       res.end(`mocknet: upstream error: ${e.message}`);
     });
     req.pipe(upstream);
+  }
+
+  // Buffer the upstream response, patch its JSON body with `edits`, and send
+  // the result (identity-encoded, content-length fixed up). Non-JSON bodies and
+  // responses over MAX_MODIFY_BYTES are forwarded untouched.
+  respondModified(
+    res: ServerResponse,
+    ures: IncomingMessage,
+    headers: Record<string, string | string[] | undefined>,
+    edits: Edit[],
+    kbps: number | null,
+  ): void {
+    const chunks: Buffer[] = [];
+    ures.on("data", (c: Buffer) => chunks.push(c));
+    ures.on("error", () => {
+      try {
+        res.destroy();
+      } catch {}
+    });
+    ures.on("end", () => {
+      let buf = Buffer.concat(chunks);
+      const enc = String(headers["content-encoding"] ?? "").toLowerCase();
+      let decoded = false;
+      try {
+        if (enc === "gzip" || enc === "x-gzip") {
+          buf = zlib.gunzipSync(buf);
+          decoded = true;
+        } else if (enc === "deflate") {
+          buf = zlib.inflateSync(buf);
+          decoded = true;
+        } else if (enc === "br") {
+          buf = zlib.brotliDecompressSync(buf);
+          decoded = true;
+        }
+      } catch {
+        // undecodable: forward the raw bytes unchanged
+      }
+      const patched = decoded || !enc ? patchBody(buf.toString("utf8"), edits) : null;
+      if (!patched) {
+        reqLog("   modify: body is not JSON (or undecodable), passed through unchanged");
+        res.writeHead(ures.statusCode ?? 502, headers);
+        res.end(buf);
+        return;
+      }
+      const detail = patched.edits.map((e) => `${e.path}: ${e.applied}`).join(", ");
+      reqLog(
+        patched.changed > 0
+          ? `   modify: ${patched.changed} replacement(s) (${detail})`
+          : `   modify: no edit matched an existing property (${detail})`,
+      );
+      const h = { ...headers };
+      if (decoded) {
+        delete h["content-encoding"];
+      }
+      const out = Buffer.from(patched.text, "utf8");
+      h["content-length"] = String(out.length);
+      h["x-mocknet-modified"] = String(patched.changed);
+      res.writeHead(ures.statusCode ?? 502, h);
+      if (kbps) {
+        this.throttle(Readable.from([out]) as unknown as IncomingMessage, res, kbps);
+      } else {
+        res.end(out);
+      }
+    });
   }
 
   throttle(ures: IncomingMessage, res: ServerResponse, kbps: number): void {

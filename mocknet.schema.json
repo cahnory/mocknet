@@ -99,10 +99,37 @@
         {
           "type": "object",
           "properties": {
+            "type": { "const": "modify" },
+            "set": {
+              "type": "object",
+              "minProperties": 1,
+              "description": "JSONPath (RFC 9535 subset) -> new value, e.g. \"$..codeTabEnabled\": false. Supports $.a.b, $['a'], $[0]/$[-1], $[*]/$.*, $..name. Slices/filters rejected. Only existing nodes are replaced. Applied to the real (proxied) response body when it is JSON or newline-delimited JSON."
+            },
+            "latency_ms": { "type": "number", "minimum": 0 },
+            "jitter_ms": { "type": "number", "minimum": 0 },
+            "drop_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+            "bandwidth_kbps": { "type": "number", "minimum": 0 }
+          },
+          "required": ["type", "set"]
+        },
+        {
+          "type": "object",
+          "properties": {
             "type": { "const": "sequence" },
             "steps": { "type": "array", "items": { "$ref": "#/$defs/action" }, "minItems": 1 }
           },
           "required": ["type", "steps"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "modify": {
+              "type": "object",
+              "minProperties": 1,
+              "description": "Shorthand for {type:'modify', set:...} — passthrough + patch of the response body."
+            }
+          },
+          "required": ["modify"]
         },
         {
           "type": "object",

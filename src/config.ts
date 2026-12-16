@@ -7,6 +7,9 @@ import fs from "node:fs";
 import { parse as jsoncParse, printParseErrorCode } from "jsonc-parser";
 import type { ParseError } from "jsonc-parser";
 
+import { compileEdits } from "./modify.ts";
+import type { Edit } from "./modify.ts";
+
 /* ------------------------------------------------------------------ */
 /* Config: loading, validation, normalization                           */
 /* ------------------------------------------------------------------ */
@@ -33,11 +36,24 @@ export interface PassthroughAction {
   latency_ms: number;
   type: "passthrough";
 }
+// Forwards the request for real (same network knobs as passthrough), buffers
+// the response and replaces properties inside it when the body is JSON (whole
+// document or newline-delimited JSON). `set` maps a JSONPath (RFC 9535
+// subset, see modify.ts) to the new value; only existing nodes are replaced.
+export interface ModifyAction {
+  bandwidth_kbps: number | null;
+  drop_rate: number | null;
+  edits: Edit[]; // compiled from "set"
+  jitter_ms: number;
+  latency_ms: number;
+  set: Record<string, unknown>; // raw path -> value (for logging / dry-run)
+  type: "modify";
+}
 interface SequenceAction {
   steps: StepAction[];
   type: "sequence";
 }
-export type StepAction = RespondAction | FailAction | PassthroughAction;
+export type StepAction = RespondAction | FailAction | PassthroughAction | ModifyAction;
 type Action = StepAction | SequenceAction;
 
 export interface Rule {
@@ -191,6 +207,10 @@ function normalizeAction(rawAction: unknown, rule: string, where: string): StepA
   if (a.unreachable !== undefined && a.type === undefined) {
     a = { type: "fail", ...a, mode: a.mode || "connection_refused" };
   }
+  if (a.modify !== undefined && a.type === undefined) {
+    // {"modify": {"path": value, ...}, "latency_ms": ...} = passthrough + patch
+    a = { type: "modify", ...a, set: a.modify };
+  }
   if (a.type === undefined) {
     throw new Error(configError(rule, `${where} is missing "type"`));
   }
@@ -240,11 +260,29 @@ function normalizeAction(rawAction: unknown, rule: string, where: string): StepA
         type: "passthrough",
       };
     }
+    case "modify": {
+      const set = a.set !== undefined ? a.set : a.modify;
+      if (!set || typeof set !== "object" || Array.isArray(set)) {
+        throw new Error(
+          configError(rule, `${where}: "set" must be an object mapping JSONPath -> value`),
+        );
+      }
+      const setObj = set as Record<string, unknown>;
+      return {
+        bandwidth_kbps: a.bandwidth_kbps === undefined ? null : toPos(a.bandwidth_kbps),
+        drop_rate: a.drop_rate === undefined ? 0 : toPos(a.drop_rate),
+        edits: compileEdits(setObj, rule),
+        jitter_ms: toPos(a.jitter_ms) || 0,
+        latency_ms: toPos(a.latency_ms) || 0,
+        set: { ...setObj },
+        type: "modify",
+      };
+    }
     default:
       throw new Error(
         configError(
           rule,
-          `${where}: unknown action type "${a.type}" (respond|fail|passthrough|sequence)`,
+          `${where}: unknown action type "${a.type}" (respond|fail|passthrough|modify|sequence)`,
         ),
       );
   }
