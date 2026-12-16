@@ -69,6 +69,9 @@ Actions in rules:
 Shorthands: {"status":503} => respond; {"unreachable":true} => fail/connection_refused;
 {"modify":{...}} => modify. set keys are JSONPath (RFC 9535 subset): $.a.b, $['a'],
 $[0]/$[-1], $[*]/$.*, $..name (slices/filters unsupported).
+Add "log": true to a rule to dump extra detail to the request log when it matches
+(for modify: response content-encoding, decoded or not, and the before -> after
+diff applied to the body).
 Rules are evaluated in order; first match wins; no match = untouched passthrough.
 `.trim() + "\n",
   );

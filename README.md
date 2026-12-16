@@ -222,6 +222,10 @@ mocknet run -c faults.json --log-file /tmp/fp-requests.log --max-log-size 5M
   matches `/a/b`). Prefix `~` for a raw regex. Missing scheme matches both
   `http://` and `https://`; `*://` matches any scheme.
 - `method`: string or array, uppercase.
+- `log`: optional boolean (default `false`). Opt-in debug logging: when this
+  rule matches, extra `... [log]:` lines go to the request log — for `modify`,
+  the upstream response `content-encoding`, whether the body was decoded, and
+  the `before -> after` diff applied to each patched property.
 - Rules are evaluated in order; **first match wins**.
 - `mocknet check -c faults.json POST https://host/path` prints which rule
   would fire.
@@ -246,17 +250,17 @@ do nothing.
 `modify` proxies the request to the real server like `passthrough`, but buffers
 the response and replaces properties inside it — the one thing `respond` can't
 do, since a fixed body can't follow the real server. Use it to flip a single
-field (e.g. `codeTabEnabled`) inside an otherwise genuine response:
+field (e.g. `betaEnabled`) inside an otherwise genuine response:
 
 ```jsonc
-"settings-code-off": {
-  "path": "*://local-chat.mistral.ai/api/trpc/**settings.get**",
+"disable-beta": {
+  "path": "*://api.example.com/v1/account",
   "method": "GET",
   "action": {
     "type": "modify",
-    // tRPC batches several procedures in one reply (an array, or a stream of
-    // JSON lines with httpBatchStreamLink), so target the field at any depth:
-    "set": { "$..codeTabEnabled": false },
+    // the field may be nested at any depth in the reply, so target it
+    // recursively:
+    "set": { "$..betaEnabled": false },
   },
 },
 ```
@@ -265,11 +269,11 @@ field (e.g. `codeTabEnabled`) inside an otherwise genuine response:
 [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535.html), parsed internally (no
 dependency):
 
-- `$.result.data.codeTabEnabled` — child members (dot shorthand)
+- `$.result.data.betaEnabled` — child members (dot shorthand)
 - `$['result']["data"]` — bracketed, quoted names
 - `$[0].result` / `$[-1]` — array index (negative = from the end)
 - `$[*]` / `$.result.*` — wildcard: every element of an array / every value of an object
-- `$..codeTabEnabled` — recursive descent: that member at any depth
+- `$..betaEnabled` — recursive descent: that member at any depth
 
 Slices (`$[1:3]`) and filters (`$[?(...)]`) are rejected at config load.
 
@@ -279,16 +283,28 @@ Semantics and edge cases:
   counted in the request log — a wildcard can't inject a field into unrelated
   parts of a batched response. (`"$"` alone replaces the whole document.)
 - The body is patched when it parses as one JSON document **or** as
-  newline-delimited JSON (each line patched independently) — that covers tRPC
-  batch arrays and `httpBatchStreamLink` streams. Anything else (HTML, images,
+  newline-delimited JSON (each line patched independently) — that covers batched
+  array replies and streamed JSON lines. Anything else (HTML, images,
   undecodable bodies) is forwarded byte-for-byte unchanged.
-- `content-encoding` (gzip/deflate/br) is decoded before patching and the reply
-  is sent identity-encoded with a corrected `content-length`; an
+- `content-encoding` (gzip/deflate/br/zstd) is decoded before patching and the
+  reply is sent identity-encoded with a corrected `content-length`; an
   `x-mocknet-modified: <n>` header reports how many leaves changed.
 - Bodies larger than 10 MiB (and `204`/`304`/`HEAD` responses) are never
   buffered — they stream through untouched.
 - Request-side knobs (`latency_ms`, `jitter_ms`, `drop_rate`,
   `bandwidth_kbps`) work as in `passthrough` and combine with `set`.
+- Add `"log": true` to the rule to see exactly what happened in the request
+  log: the request's `accept-encoding`, the upstream `content-encoding` and
+  whether it was decoded, and one `diff <jsonpath>: <old> -> <new>` line per
+  patched property (capped, values truncated):
+
+  ```jsonc
+  "disable-beta": {
+    "path": "*://api.example.com/v1/account",
+    "log": true,
+    "action": { "type": "modify", "set": { "$..betaEnabled": false } },
+  },
+  ```
 
 ## Limitations
 

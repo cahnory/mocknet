@@ -54,6 +54,10 @@
           ],
           "description": "HTTP methods to match (default: all)."
         },
+        "log": {
+          "type": "boolean",
+          "description": "Opt-in per-rule debug logging: when this rule matches, extra detail lines go to the request log — for modify: upstream content-encoding, whether the body was decoded, and the before -> after diff applied to the body."
+        },
         "action": { "$ref": "#/$defs/action" },
         "sequence": { "$ref": "#/$defs/sequence" }
       },

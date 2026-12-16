@@ -47,6 +47,21 @@ const GROUPS = "X25519:prime256v1:secp384r1";
 // untouched), so a rule cannot make the proxy swallow a huge download.
 const MAX_MODIFY_BYTES = 10 * 1024 * 1024; // 10 MiB
 
+// Cap for values/snippets printed by the opt-in per-rule "log" lines.
+const LOG_CLIP = 200;
+const LOG_MAX_CHANGES = 10;
+
+function clip(s: string, n = LOG_CLIP): string {
+  return s.length > n ? s.slice(0, n) + `...(${s.length} chars)` : s;
+}
+function clipJson(v: unknown): string {
+  try {
+    return clip(JSON.stringify(v) ?? "undefined");
+  } catch {
+    return String(v);
+  }
+}
+
 interface ProxyOpts {
   caDir: string;
   hijack: boolean;
@@ -189,7 +204,7 @@ export class MockNet {
     } else {
       action = r.action;
     }
-    this.execute(req, res, action, proto, host, urlPath);
+    this.execute(req, res, action, proto, host, urlPath, r.log);
   }
 
   execute(
@@ -199,6 +214,7 @@ export class MockNet {
     proto: string,
     host: string,
     urlPath: string,
+    ruleLog = false,
   ): void {
     switch (action.type) {
       case "respond": {
@@ -264,13 +280,13 @@ export class MockNet {
         if (delay) {
           reqLog(`   ${action.type}: delaying ${delay}ms`);
           const t = setTimeout(() => {
-            void this.passthrough(req, res, proto, host, urlPath, action);
+            void this.passthrough(req, res, proto, host, urlPath, action, ruleLog);
           }, delay);
           req.on("error", () => clearTimeout(t));
           res.on("error", () => clearTimeout(t));
           return;
         }
-        void this.passthrough(req, res, proto, host, urlPath, action);
+        void this.passthrough(req, res, proto, host, urlPath, action, ruleLog);
         return;
       }
     }
@@ -283,6 +299,7 @@ export class MockNet {
     hostHeader: string,
     urlPath: string,
     action: Partial<Omit<PassthroughAction, "type">> & Partial<Pick<ModifyAction, "edits">>,
+    ruleLog = false,
   ): Promise<void> {
     const hostname = (hostHeader.split(":")[0] ?? "").toLowerCase();
     let port = Number(hostHeader.split(":")[1]) || (proto === "https" ? 443 : 80);
@@ -338,6 +355,11 @@ export class MockNet {
       rejectUnauthorized: !!this.opts.strictUpstreamTls,
       servername: serverName,
     };
+    if (action.edits && ruleLog) {
+      reqLog(
+        `   modify[log]: request accept-encoding: ${req.headers["accept-encoding"] ?? "(none)"}`,
+      );
+    }
     const upstream = mod.request(opts, (ures) => {
       const h = { ...ures.headers };
       for (const k of Object.keys(h)) {
@@ -349,8 +371,14 @@ export class MockNet {
       const cl = Number(h["content-length"] ?? NaN);
       const noBody = req.method === "HEAD" || ures.statusCode === 204 || ures.statusCode === 304;
       if (action.edits && !noBody && (Number.isNaN(cl) || cl <= MAX_MODIFY_BYTES)) {
-        this.respondModified(res, ures, h, action.edits, action.bandwidth_kbps ?? null);
+        this.respondModified(res, ures, h, action.edits, action.bandwidth_kbps ?? null, ruleLog);
         return;
+      }
+      if (action.edits && ruleLog) {
+        const why = noBody
+          ? `status ${ures.statusCode ?? "?"}/${req.method} (no body)`
+          : `content-length ${Number.isNaN(cl) ? "chunked" : cl} exceeds ${MAX_MODIFY_BYTES}`;
+        reqLog(`   modify[log]: response not buffered (${why}), streamed unchanged`);
       }
       res.writeHead(ures.statusCode ?? 502, h);
       if (action.bandwidth_kbps) {
@@ -376,13 +404,16 @@ export class MockNet {
 
   // Buffer the upstream response, patch its JSON body with `edits`, and send
   // the result (identity-encoded, content-length fixed up). Non-JSON bodies and
-  // responses over MAX_MODIFY_BYTES are forwarded untouched.
+  // responses over MAX_MODIFY_BYTES are forwarded untouched. When `verbose`
+  // (rule-level "log": true), extra detail lines describe the upstream encoding
+  // and the exact before -> after diff applied to the body.
   respondModified(
     res: ServerResponse,
     ures: IncomingMessage,
     headers: Record<string, string | string[] | undefined>,
     edits: Edit[],
     kbps: number | null,
+    verbose = false,
   ): void {
     const chunks: Buffer[] = [];
     ures.on("data", (c: Buffer) => chunks.push(c));
@@ -395,6 +426,7 @@ export class MockNet {
       let buf = Buffer.concat(chunks);
       const enc = String(headers["content-encoding"] ?? "").toLowerCase();
       let decoded = false;
+      let decodeErr: unknown = null;
       try {
         if (enc === "gzip" || enc === "x-gzip") {
           buf = zlib.gunzipSync(buf);
@@ -405,13 +437,36 @@ export class MockNet {
         } else if (enc === "br") {
           buf = zlib.brotliDecompressSync(buf);
           decoded = true;
+        } else if (enc === "zstd") {
+          // Chromium's net stack advertises zstd and Cloudflare answers with
+          // it; without this the JSONPath patch silently sees compressed bytes.
+          buf = zlib.zstdDecompressSync(buf);
+          decoded = true;
         }
-      } catch {
-        // undecodable: forward the raw bytes unchanged
+      } catch (e) {
+        decodeErr = e; // undecodable: forward the raw bytes unchanged
+      }
+      if (verbose) {
+        reqLog(
+          `   modify[log]: upstream ${ures.statusCode ?? "?"} content-encoding=${enc || "identity"} ` +
+            `content-length=${headers["content-length"] ?? "chunked"} ` +
+            `decoded=${enc ? decoded : "n/a"} body=${buf.length}B`,
+        );
       }
       const patched = decoded || !enc ? patchBody(buf.toString("utf8"), edits) : null;
       if (!patched) {
         reqLog("   modify: body is not JSON (or undecodable), passed through unchanged");
+        if (verbose) {
+          reqLog(
+            `   modify[log]: content-encoding="${enc || "identity"}" decoded=${decoded}` +
+              (decodeErr
+                ? ` (${(decodeErr as Error).message})`
+                : enc
+                  ? " (unsupported encoding)"
+                  : "") +
+              ` first-bytes=${clip(JSON.stringify(buf.subarray(0, 48).toString("latin1")), 120)}`,
+          );
+        }
         res.writeHead(ures.statusCode ?? 502, headers);
         res.end(buf);
         return;
@@ -422,6 +477,16 @@ export class MockNet {
           ? `   modify: ${patched.changed} replacement(s) (${detail})`
           : `   modify: no edit matched an existing property (${detail})`,
       );
+      if (verbose) {
+        for (const c of patched.changes.slice(0, LOG_MAX_CHANGES)) {
+          reqLog(`   modify[log]: diff ${c.path}: ${clipJson(c.before)} -> ${clipJson(c.after)}`);
+        }
+        if (patched.changes.length > LOG_MAX_CHANGES) {
+          reqLog(
+            `   modify[log]: diff ... and ${patched.changes.length - LOG_MAX_CHANGES} more change(s)`,
+          );
+        }
+      }
       const h = { ...headers };
       if (decoded) {
         delete h["content-encoding"];

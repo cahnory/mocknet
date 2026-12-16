@@ -58,6 +58,7 @@ type Action = StepAction | SequenceAction;
 
 export interface Rule {
   action: Action;
+  log: boolean; // opt-in: extra debug lines in the request log when this rule matches
   methods: string[] | null;
   name: string;
   paths: string[]; // raw path patterns (for logging / host hijacking)
@@ -76,6 +77,7 @@ export interface Config {
 // Raw (unvalidated) shapes coming from the JSON file.
 interface RawRule {
   action?: unknown;
+  log?: unknown;
   method?: unknown;
   name?: unknown;
   path?: unknown;
@@ -308,6 +310,10 @@ function compileRule(name: string, r: RawRule): Rule {
       }
     }
   }
+  if (r.log !== undefined && typeof r.log !== "boolean") {
+    throw new Error(configError(name, `"log" must be a boolean (got ${JSON.stringify(r.log)})`));
+  }
+  const ruleLog = r.log === true;
   let rawAction: unknown;
   if (r.sequence !== undefined && r.action === undefined) {
     rawAction = { steps: r.sequence, type: "sequence" };
@@ -332,6 +338,7 @@ function compileRule(name: string, r: RawRule): Rule {
   }
   return {
     action,
+    log: ruleLog,
     methods: methods ? methods.map((m) => m.toUpperCase()) : null,
     name,
     paths,

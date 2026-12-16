@@ -254,36 +254,50 @@ function applySel(node: unknown, sel: Selector, rest: Selector[], out: Ref[]): v
   }
 }
 
+// One replacement actually performed: which JSONPath matched, and the old and
+// new values (used for the opt-in per-rule "log" diff in the request log).
+interface Change {
+  after: unknown;
+  before: unknown;
+  path: string;
+}
+
 interface DocPatch {
   changed: number;
+  changes: Change[];
   doc: unknown;
   perEdit: { applied: number; path: string }[];
 }
 
 function patchDoc(doc: unknown, edits: Edit[]): DocPatch {
   const perEdit: { applied: number; path: string }[] = [];
+  const changes: Change[] = [];
   let changed = 0;
   for (const e of edits) {
     let n: number;
     if (!e.segments.length) {
+      changes.push({ after: e.value, before: doc, path: e.path });
       doc = e.value; // "$" alone replaces the whole document
       n = 1;
     } else {
       const refs: Ref[] = [];
       applySel(doc, e.segments[0]!, e.segments.slice(1), refs);
       for (const r of refs) {
+        const before = (r.parent as Record<string | number, unknown>)[r.key];
         (r.parent as Record<string | number, unknown>)[r.key] = e.value;
+        changes.push({ after: e.value, before, path: e.path });
       }
       n = refs.length;
     }
     perEdit.push({ applied: n, path: e.path });
     changed += n;
   }
-  return { changed, doc, perEdit };
+  return { changed, changes, doc, perEdit };
 }
 
 interface PatchResult {
   changed: number; // nodes replaced
+  changes: Change[]; // every replacement: path + old/new value (for logging)
   edits: { applied: number; path: string }[]; // per-edit match count
   text: string; // serialized body to send back
 }
@@ -291,7 +305,7 @@ interface PatchResult {
 // Apply every edit to a parsed JSON document and re-serialize it.
 export function patchJson(doc: unknown, edits: Edit[]): PatchResult {
   const r = patchDoc(doc, edits);
-  return { changed: r.changed, edits: r.perEdit, text: JSON.stringify(r.doc) };
+  return { changed: r.changed, changes: r.changes, edits: r.perEdit, text: JSON.stringify(r.doc) };
 }
 
 // Try whole-body JSON first; if that fails, try newline-delimited JSON
@@ -323,6 +337,7 @@ export function patchBody(body: string, edits: Edit[]): PatchResult | null {
     return null;
   }
   let changed = 0;
+  const changes: Change[] = [];
   const perEdit = edits.map((e) => ({ applied: 0, path: e.path }));
   const out = parsed.map((doc, i) => {
     if (doc === undefined) {
@@ -330,10 +345,11 @@ export function patchBody(body: string, edits: Edit[]): PatchResult | null {
     }
     const r = patchDoc(doc, edits);
     changed += r.changed;
+    changes.push(...r.changes);
     for (let j = 0; j < edits.length; j++) {
       perEdit[j]!.applied += r.perEdit[j]!.applied;
     }
     return JSON.stringify(r.doc);
   });
-  return { changed, edits: perEdit, text: out.join("\n") };
+  return { changed, changes, edits: perEdit, text: out.join("\n") };
 }

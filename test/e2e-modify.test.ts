@@ -22,6 +22,7 @@ import {
   freePort,
   listen,
   runCli,
+  sleep,
   startProxy,
   stopProxy,
   waitForOutput,
@@ -74,6 +75,9 @@ describe("unit: patchJson with JSONPath", () => {
     const edits = compileEdits({ "$.result.data.codeTabEnabled": false }, "r");
     const r = patchJson({ result: { data: { codeTabEnabled: true, other: 1 } } }, edits);
     assert.equal(r.changed, 1);
+    assert.deepEqual(r.changes, [
+      { after: false, before: true, path: "$.result.data.codeTabEnabled" },
+    ]);
     assert.deepEqual(JSON.parse(r.text), {
       result: { data: { codeTabEnabled: false, other: 1 } },
     });
@@ -98,6 +102,10 @@ describe("unit: patchJson with JSONPath", () => {
     const doc = { a: { b: [{ codeTabEnabled: true }] }, c: { codeTabEnabled: true } };
     const r = patchJson(doc, edits);
     assert.equal(r.changed, 2);
+    assert.deepEqual(r.changes, [
+      { after: false, before: true, path: "$..codeTabEnabled" },
+      { after: false, before: true, path: "$..codeTabEnabled" },
+    ]);
     assert.deepEqual(JSON.parse(r.text), {
       a: { b: [{ codeTabEnabled: false }] },
       c: { codeTabEnabled: false },
@@ -108,6 +116,7 @@ describe("unit: patchJson with JSONPath", () => {
     const edits = compileEdits({ "$.result.data.nope": 1 }, "r");
     const r = patchJson({ result: { data: {} } }, edits);
     assert.equal(r.changed, 0);
+    assert.deepEqual(r.changes, []);
     assert.deepEqual(JSON.parse(r.text), { result: { data: {} } });
   });
 
@@ -122,6 +131,9 @@ describe("unit: patchJson with JSONPath", () => {
     const edits = compileEdits({ $: { replaced: true } }, "r");
     const r = patchJson({ anything: 1 }, edits);
     assert.equal(r.changed, 1);
+    assert.deepEqual(r.changes, [
+      { after: { replaced: true }, before: { anything: 1 }, path: "$" },
+    ]);
     assert.deepEqual(JSON.parse(r.text), { replaced: true });
   });
 });
@@ -143,6 +155,7 @@ describe("unit: patchBody", () => {
     const r = patchBody(body, edits);
     assert.ok(r);
     assert.equal(r.changed, 1);
+    assert.deepEqual(r.changes, [{ after: false, before: true, path: "$..codeTabEnabled" }]);
     const lines = r.text.split("\n");
     assert.deepEqual(JSON.parse(lines[0]!), { result: { data: { codeTabEnabled: false } } });
     assert.deepEqual(JSON.parse(lines[1]!), { result: { data: { name: "x" } } });
@@ -224,6 +237,24 @@ describe("unit: modify config validation", () => {
     assert.equal(a.steps[1]!.type, "modify");
   });
 
+  test('rule-level "log" compiles to a boolean, rejects non-boolean', () => {
+    const cfg = loadConfig(
+      write({ r: { action: { status: 200 }, log: true, path: "https://h.test/**" } }),
+    );
+    assert.equal(cfg.rules[0]!.log, true);
+    const cfgDefault = loadConfig(
+      write({ r: { action: { status: 200 }, path: "https://h.test/**" } }),
+    );
+    assert.equal(cfgDefault.rules[0]!.log, false);
+    assert.throws(
+      () =>
+        loadConfig(
+          write({ r: { action: { status: 200 }, log: "yes", path: "https://h.test/**" } }),
+        ),
+      /"log" must be a boolean/,
+    );
+  });
+
   test("rejects bad set / bad path", () => {
     assert.throws(
       () =>
@@ -264,11 +295,14 @@ describe("unit: modify config validation", () => {
 
 describe("e2e: modify action patches real responses", () => {
   const caDir = fs.mkdtempSync(path.join(os.tmpdir(), "fp-ca-mod-"));
+  const logFile = path.join(caDir, "mocknet.log"); // default request log (<ca-dir>/mocknet.log)
   let cfgPath: string;
   let proxy: ProxyHandle;
   let proxyPort: number;
   let upHttp: http.Server;
   let upPort: number;
+
+  const readLog = (): string => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "");
 
   interface FullResp {
     body: string;
@@ -336,6 +370,33 @@ describe("e2e: modify action patches real responses", () => {
           });
           rs.end(zlib.gzipSync(Buffer.from(settings)));
           return;
+        case "/api/log-plain":
+          rs.writeHead(200, { "content-type": "application/json" });
+          rs.end(settings);
+          return;
+        case "/api/log-gzip":
+          rs.writeHead(200, {
+            "content-encoding": "gzip",
+            "content-type": "application/json",
+          });
+          rs.end(zlib.gzipSync(Buffer.from(settings)));
+          return;
+        case "/api/log-bogus":
+          // an encoding mocknet does not decode: body must pass through raw
+          rs.writeHead(200, {
+            "content-encoding": "x-bogus",
+            "content-type": "application/json",
+          });
+          rs.end(settings);
+          return;
+        case "/api/log-zstd":
+          // what Cloudflare actually serves to Chromium (accept-encoding zstd)
+          rs.writeHead(200, {
+            "content-encoding": "zstd",
+            "content-type": "application/json",
+          });
+          rs.end(zlib.zstdCompressSync(Buffer.from(settings)));
+          return;
         case "/api/other":
           rs.writeHead(200, { "content-type": "application/json" });
           rs.end(JSON.stringify({ result: { data: { name: "x" } } }));
@@ -365,6 +426,26 @@ describe("e2e: modify action patches real responses", () => {
               // shorthand form + knobs
               action: { latency_ms: 0, modify: { "$.result.data.codeTabEnabled": false } },
               path: `http://example.test:${upPort}/api/gzip`,
+            },
+            "flip-log-bogus": {
+              action: { set: { "$..codeTabEnabled": false }, type: "modify" },
+              log: true,
+              path: `http://example.test:${upPort}/api/log-bogus`,
+            },
+            "flip-log-gzip": {
+              action: { set: { "$.result.data.codeTabEnabled": false }, type: "modify" },
+              log: true,
+              path: `http://example.test:${upPort}/api/log-gzip`,
+            },
+            "flip-log-plain": {
+              action: { set: { "$..codeTabEnabled": false }, type: "modify" },
+              log: true,
+              path: `http://example.test:${upPort}/api/log-plain`,
+            },
+            "flip-log-zstd": {
+              action: { set: { "$..codeTabEnabled": false }, type: "modify" },
+              log: true,
+              path: `http://example.test:${upPort}/api/log-zstd`,
             },
             "flip-missing-leaf": {
               action: { set: { "$.result.data.codeTabEnabled": false }, type: "modify" },
@@ -470,6 +551,75 @@ describe("e2e: modify action patches real responses", () => {
     const r = await httpRequest(opts("/health"));
     assert.equal(r.status, 200);
     assert.equal(r.body, "HTTP-OK");
+  });
+
+  test("rules without log:true emit no [log] detail lines", async () => {
+    await sleep(300);
+    assert.ok(!/\[log\]/.test(readLog()), readLog());
+  });
+
+  test("log:true dumps upstream encoding + before -> after diff to the request log", async () => {
+    const r = await reqFull("/api/log-plain");
+    assert.equal(r.status, 200);
+    assert.deepEqual(JSON.parse(r.body), {
+      result: { data: { codeTabEnabled: false, org: "acme" } },
+    });
+    await sleep(300);
+    const l = readLog();
+    assert.match(l, /modify\[log\]: request accept-encoding: /, l);
+    assert.match(
+      l,
+      /modify\[log\]: upstream 200 content-encoding=identity content-length=\S+ decoded=n\/a body=\d+B/,
+      l,
+    );
+    assert.match(l, /modify\[log\]: diff \$\.\.codeTabEnabled: true -> false/, l);
+  });
+
+  test("log:true on a gzipped response reports decoded=true and the diff", async () => {
+    const r = await reqFull("/api/log-gzip");
+    assert.equal(r.status, 200);
+    assert.equal(r.headers["content-encoding"], undefined);
+    assert.deepEqual(JSON.parse(r.body), {
+      result: { data: { codeTabEnabled: false, org: "acme" } },
+    });
+    await sleep(300);
+    const l = readLog();
+    assert.match(l, /modify\[log\]: upstream 200 content-encoding=gzip \S+ decoded=true/, l);
+    assert.match(l, /modify\[log\]: diff \$\.result\.data\.codeTabEnabled: true -> false/, l);
+  });
+
+  test("log:true on a zstd response (Cloudflare/Chromium): decoded=true, diff applied", async () => {
+    const r = await reqFull("/api/log-zstd");
+    assert.equal(r.status, 200);
+    assert.equal(r.headers["content-encoding"], undefined); // sent back identity-encoded
+    assert.deepEqual(JSON.parse(r.body), {
+      result: { data: { codeTabEnabled: false, org: "acme" } },
+    });
+    assert.equal(r.headers["x-mocknet-modified"], "1");
+    assert.equal(Number(r.headers["content-length"]), Buffer.byteLength(r.body));
+    await sleep(300);
+    const l = readLog();
+    assert.match(l, /modify\[log\]: upstream 200 content-encoding=zstd \S+ decoded=true/, l);
+    assert.match(l, /modify\[log\]: diff \$\.\.codeTabEnabled: true -> false/, l);
+  });
+
+  test("log:true reports an unsupported content-encoding, body passed through raw", async () => {
+    const r = await reqFull("/api/log-bogus");
+    assert.equal(r.status, 200);
+    assert.equal(r.headers["content-encoding"], "x-bogus");
+    // untouched: still encoded, still the original value
+    assert.deepEqual(JSON.parse(r.body), {
+      result: { data: { codeTabEnabled: true, org: "acme" } },
+    });
+    await sleep(300);
+    const l = readLog();
+    assert.match(l, /modify: body is not JSON \(or undecodable\), passed through unchanged/, l);
+    assert.match(l, /modify\[log\]: upstream 200 content-encoding=x-bogus \S+ decoded=false/, l);
+    assert.match(
+      l,
+      /modify\[log\]: content-encoding="x-bogus" decoded=false \(unsupported encoding\) first-bytes=/,
+      l,
+    );
   });
 });
 
