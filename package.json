@@ -1,6 +1,6 @@
 {
   "name": "mocknet",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "System-level HTTP fault-injection proxy: simulate server errors, timeouts and unreachable hosts for any app on the machine, driven by a JSON rules file.",
   "bugs": {
     "url": "https://github.com/cahnory/mocknet/issues"
