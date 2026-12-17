@@ -93,6 +93,7 @@
           "type": "object",
           "properties": {
             "type": { "const": "passthrough" },
+            "throttle": { "$ref": "#/$defs/throttle" },
             "latency_ms": { "type": "number", "minimum": 0 },
             "jitter_ms": { "type": "number", "minimum": 0 },
             "drop_rate": { "type": "number", "minimum": 0, "maximum": 1 },
@@ -109,6 +110,7 @@
               "minProperties": 1,
               "description": "JSONPath (RFC 9535 subset) -> new value, e.g. \"$..codeTabEnabled\": false. Supports $.a.b, $['a'], $[0]/$[-1], $[*]/$.*, $..name. Slices/filters rejected. Only existing nodes are replaced. Applied to the real (proxied) response body when it is JSON or newline-delimited JSON."
             },
+            "throttle": { "$ref": "#/$defs/throttle" },
             "latency_ms": { "type": "number", "minimum": 0 },
             "jitter_ms": { "type": "number", "minimum": 0 },
             "drop_rate": { "type": "number", "minimum": 0, "maximum": 1 },
@@ -154,6 +156,43 @@
       "items": { "$ref": "#/$defs/action" },
       "minItems": 1,
       "description": "Shorthand for {type:'sequence', steps:[...]} — cycles one step per request."
+    },
+    "throttle": {
+      "oneOf": [
+        {
+          "enum": ["edge", "slow-3g", "fast-3g", "4g"],
+          "description": "Named network profile, merged into latency_ms/jitter_ms/drop_rate/bandwidth_kbps (an explicit key next to \"throttle\" wins). Approximate values: edge = 300ms + 240kbps, slow-3g = 400ms + 400kbps, fast-3g = 150ms + 1.6Mbps, 4g = 40ms + 10Mbps."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "latency_ms": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Fixed delay before the request is forwarded."
+            },
+            "jitter_ms": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Random extra delay, 0..jitter_ms per request."
+            },
+            "drop_rate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Probability of dropping the connection instead of forwarding."
+            },
+            "bandwidth_kbps": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Cap the response body download rate (kilobits/s)."
+            }
+          },
+          "description": "Custom throttle values (any subset)."
+        }
+      ],
+      "description": "Throttle the proxied traffic: a preset name or custom knobs, applied like the passthrough network options."
     },
     "profile": {
       "type": "object",

@@ -63,6 +63,9 @@ Actions in rules:
   {"type":"respond","status":500,"body":"boom","headers":{},"retry_after":30}
   {"type":"fail","mode":"connection_refused|timeout|connection_reset|dns_failure","timeout_ms":30000}
   {"type":"passthrough","latency_ms":2000,"jitter_ms":500,"drop_rate":0.1,"bandwidth_kbps":64}
+  {"type":"passthrough","throttle":"slow-3g"}   preset profile: edge|slow-3g|fast-3g|4g,
+                                                or custom {"throttle":{"latency_ms":300,"bandwidth_kbps":500}}
+                                                (explicit latency_ms/... keys next to "throttle" override it)
   {"type":"modify","set":{"$..codeTabEnabled":false}}  real response, patched JSON field
   {"type":"sequence","steps":[...]}                    cycles through steps per request
 
@@ -123,8 +126,10 @@ function sampleConfig(): RawConfig {
         method: ["PUT", "POST"],
         path: ["http://www.google.com/**/*", "http://www.google.fr/**/*"],
       },
+      // Throttle with a named profile (edge|slow-3g|fast-3g|4g) or custom
+      // knobs: {throttle: {latency_ms: 2000, jitter_ms: 500, bandwidth_kbps: 64}}
       "slow-cdn": {
-        action: { jitter_ms: 500, latency_ms: 2000, type: "passthrough" },
+        action: { throttle: "slow-3g", type: "passthrough" },
         path: "https://cdn.example.net/**/*",
       },
     },

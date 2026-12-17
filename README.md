@@ -110,10 +110,10 @@ map a **profile name** to an ordered list of rule names, and
       "path": "https://cdn.example.net/**/*",
       "action": {
         "type": "passthrough",
-        "latency_ms": 2000,
-        "jitter_ms": 500,
-        "drop_rate": 0.1,
-        "bandwidth_kbps": 64,
+        // named network profile, or custom knobs:
+        // { "throttle": { "latency_ms": 2000, "jitter_ms": 500, "bandwidth_kbps": 64 } }
+        "throttle": "slow-3g",
+        "drop_rate": 0.1, // explicit keys next to "throttle" override the preset
       },
     },
     "flaky-then-ok": {
@@ -236,7 +236,7 @@ mocknet run -c faults.json --log-file /tmp/fp-requests.log --max-log-size 5M
 | ------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
 | `respond`     | `status` (100-599), `body` or `json`, `headers`, `retry_after`                                             | synthesize an HTTP response, never contact the server        |
 | `fail`        | `mode`: `connection_refused`, `timeout` (+ `timeout_ms`, default 30000), `connection_reset`, `dns_failure` | simulate network failure at that layer                       |
-| `passthrough` | `latency_ms`, `jitter_ms`, `drop_rate` (0-1), `bandwidth_kbps`                                             | forward for real, with degraded network                      |
+| `passthrough` | `throttle` (preset or custom), plus `latency_ms`, `jitter_ms`, `drop_rate` (0-1), `bandwidth_kbps`         | forward for real, with degraded network                      |
 | `modify`      | `set` (JSONPath → value), plus the `passthrough` knobs                                                     | forward for real, then patch properties in the JSON response |
 | `sequence`    | `steps`: array of the above (also usable as rule-level `sequence` shorthand)                               | cycle through the steps, one per request                     |
 
@@ -244,6 +244,39 @@ Shorthands: `{"status": 503}` is `respond`; `{"unreachable": true}` is
 `fail/connection_refused`; `{"modify": {...}}` is `modify`. Unknown keys make
 config loading fail with the offending rule number, so typos don't silently
 do nothing.
+
+### Throttling (`throttle` on `passthrough` / `modify`)
+
+`throttle` degrades the network of a real (proxied) request. It takes either a
+**preset name** (an enum in `mocknet.schema.json`, so editors autocomplete it)
+or a **custom object** with any subset of the knobs:
+
+```jsonc
+"action": { "type": "passthrough", "throttle": "slow-3g" }
+"action": { "type": "passthrough", "throttle": { "latency_ms": 2000, "bandwidth_kbps": 64, "jitter_ms": 500, "drop_rate": 0.1 } }
+```
+
+Presets (approximate, download direction; `latency_ms` is the delay added
+before the request is forwarded):
+
+| preset    | latency_ms | bandwidth_kbps |
+| --------- | ---------- | -------------- |
+| `edge`    | 300        | 240            |
+| `slow-3g` | 400        | 400            |
+| `fast-3g` | 150        | 1600           |
+| `4g`      | 40         | 10000          |
+
+A preset is merged into `latency_ms` / `jitter_ms` / `drop_rate` /
+`bandwidth_kbps`; an explicit key written next to `throttle` overrides the
+preset's value for that key:
+
+```jsonc
+"action": { "type": "passthrough", "throttle": "slow-3g", "drop_rate": 0.1 }
+```
+
+An unknown preset name or an unknown key in the custom object fails config
+loading with the offending rule. `throttle` also works on `modify` and on
+`sequence` steps (they are passthrough-based actions).
 
 ### Modifying properties in real responses (`modify`)
 

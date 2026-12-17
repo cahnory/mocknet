@@ -17,6 +17,23 @@ import type { Edit } from "./modify.ts";
 type FailMode = "connection_refused" | "timeout" | "connection_reset" | "dns_failure";
 const FAIL_MODES: FailMode[] = ["connection_refused", "timeout", "connection_reset", "dns_failure"];
 
+// Named network profiles for the "throttle" option of passthrough/modify
+// actions. Values are approximate (download direction; latency is the delay
+// added before the request is forwarded). The names are duplicated as an
+// enum in mocknet.schema.json — test/e2e-throttle.test.ts keeps them in sync.
+interface ThrottleKnobs {
+  bandwidth_kbps?: number | undefined;
+  drop_rate?: number | undefined;
+  jitter_ms?: number | undefined;
+  latency_ms?: number | undefined;
+}
+export const THROTTLE_PRESETS: Record<string, ThrottleKnobs> = {
+  "4g": { bandwidth_kbps: 10000, latency_ms: 40 },
+  edge: { bandwidth_kbps: 240, latency_ms: 300 },
+  "fast-3g": { bandwidth_kbps: 1600, latency_ms: 150 },
+  "slow-3g": { bandwidth_kbps: 400, latency_ms: 400 },
+};
+
 interface RespondAction {
   body: string | undefined;
   headers: Record<string, string>;
@@ -34,6 +51,7 @@ export interface PassthroughAction {
   drop_rate: number | null;
   jitter_ms: number;
   latency_ms: number;
+  throttle: string | Record<string, unknown> | null; // raw preset name / custom knobs, already merged into the fields above
   type: "passthrough";
 }
 // Forwards the request for real (same network knobs as passthrough), buffers
@@ -47,6 +65,7 @@ export interface ModifyAction {
   jitter_ms: number;
   latency_ms: number;
   set: Record<string, unknown>; // raw path -> value (for logging / dry-run)
+  throttle: string | Record<string, unknown> | null; // raw preset name / custom knobs, already merged into the fields above
   type: "modify";
 }
 interface SequenceAction {
@@ -125,6 +144,81 @@ function toPos(v: unknown): number | null {
     throw new Error(`expected a non-negative number, got ${JSON.stringify(v)}`);
   }
   return n;
+}
+function toRate(v: unknown): number | null {
+  const n = toPos(v);
+  if (n !== null && n > 1) {
+    throw new Error(`expected a number in 0..1, got ${JSON.stringify(v)}`);
+  }
+  return n;
+}
+
+// Resolve the "throttle" option of a passthrough/modify action into knobs:
+// either a preset name (see THROTTLE_PRESETS) or a custom object with any
+// subset of latency_ms / jitter_ms / drop_rate / bandwidth_kbps.
+function resolveThrottle(raw: unknown, rule: string, where: string): ThrottleKnobs {
+  if (typeof raw === "string") {
+    const preset = THROTTLE_PRESETS[raw];
+    if (!preset) {
+      throw new Error(
+        configError(
+          rule,
+          `${where}: unknown throttle preset "${raw}" (available: ${Object.keys(THROTTLE_PRESETS).join(", ")})`,
+        ),
+      );
+    }
+    return { ...preset };
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const knobs: ThrottleKnobs = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (k === "drop_rate") {
+        knobs.drop_rate = toRate(v) ?? 0;
+      } else if (k === "latency_ms" || k === "jitter_ms" || k === "bandwidth_kbps") {
+        knobs[k] = toPos(v) ?? 0;
+      } else {
+        throw new Error(
+          configError(
+            rule,
+            `${where}: unknown throttle key "${k}" (latency_ms|jitter_ms|drop_rate|bandwidth_kbps)`,
+          ),
+        );
+      }
+    }
+    return knobs;
+  }
+  throw new Error(
+    configError(
+      rule,
+      `${where}: "throttle" must be a preset name (${Object.keys(THROTTLE_PRESETS).join("|")}) or an object of knobs`,
+    ),
+  );
+}
+
+// Merge throttle knobs with the explicit top-level action keys: an explicit
+// key always wins over the preset/custom value.
+function networkKnobs(
+  a: Record<string, unknown>,
+  t: ThrottleKnobs,
+  rule: string,
+  where: string,
+): { bandwidth_kbps: number | null; drop_rate: number; jitter_ms: number; latency_ms: number } {
+  const rawDrop = a.drop_rate !== undefined ? a.drop_rate : t.drop_rate;
+  let drop = 0;
+  if (rawDrop !== undefined) {
+    try {
+      drop = toRate(rawDrop) ?? 0;
+    } catch (e) {
+      throw new Error(configError(rule, `${where}: "drop_rate": ${(e as Error).message}`));
+    }
+  }
+  return {
+    bandwidth_kbps:
+      a.bandwidth_kbps !== undefined ? toPos(a.bandwidth_kbps) : (t.bandwidth_kbps ?? null),
+    drop_rate: drop,
+    jitter_ms: a.jitter_ms !== undefined ? toPos(a.jitter_ms) || 0 : (t.jitter_ms ?? 0),
+    latency_ms: a.latency_ms !== undefined ? toPos(a.latency_ms) || 0 : (t.latency_ms ?? 0),
+  };
 }
 function toStrArray(v: unknown, what: string): string[] | null {
   if (v === undefined) {
@@ -254,11 +348,11 @@ function normalizeAction(rawAction: unknown, rule: string, where: string): StepA
       };
     }
     case "passthrough": {
+      const t = a.throttle === undefined ? {} : resolveThrottle(a.throttle, rule, where);
       return {
-        bandwidth_kbps: a.bandwidth_kbps === undefined ? null : toPos(a.bandwidth_kbps),
-        drop_rate: a.drop_rate === undefined ? 0 : toPos(a.drop_rate),
-        jitter_ms: toPos(a.jitter_ms) || 0,
-        latency_ms: toPos(a.latency_ms) || 0,
+        ...networkKnobs(a, t, rule, where),
+        throttle:
+          a.throttle === undefined ? null : (a.throttle as string | Record<string, unknown>),
         type: "passthrough",
       };
     }
@@ -270,13 +364,13 @@ function normalizeAction(rawAction: unknown, rule: string, where: string): StepA
         );
       }
       const setObj = set as Record<string, unknown>;
+      const t = a.throttle === undefined ? {} : resolveThrottle(a.throttle, rule, where);
       return {
-        bandwidth_kbps: a.bandwidth_kbps === undefined ? null : toPos(a.bandwidth_kbps),
-        drop_rate: a.drop_rate === undefined ? 0 : toPos(a.drop_rate),
+        ...networkKnobs(a, t, rule, where),
         edits: compileEdits(setObj, rule),
-        jitter_ms: toPos(a.jitter_ms) || 0,
-        latency_ms: toPos(a.latency_ms) || 0,
         set: { ...setObj },
+        throttle:
+          a.throttle === undefined ? null : (a.throttle as string | Record<string, unknown>),
         type: "modify",
       };
     }
