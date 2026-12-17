@@ -97,11 +97,16 @@ function sampleConfig(): RawConfig {
     rules: {
       "api-500": {
         action: { json: { error: "injected" }, status: 500, type: "respond" },
-        path: ["http://www.someserver.com/api/**/*"],
+        path: ["http://www.example.com/api/**/*"],
+      },
+      "down-unreachable": {
+        action: { mode: "timeout", timeout_ms: 15000, type: "fail" },
+        method: "GET",
+        path: "http://down.example.com/**/*",
       },
       "flaky-then-ok": {
         method: "POST",
-        path: "https://api.example.org/v2/payments",
+        path: "https://api.example.com/v2/payments",
         sequence: [
           { mode: "timeout", type: "fail" },
           { retry_after: 1, status: 503, type: "respond" },
@@ -114,23 +119,18 @@ function sampleConfig(): RawConfig {
       "flip-a-field": {
         action: { set: { "$..codeTabEnabled": false }, type: "modify" },
         method: "GET",
-        path: "https://api.example.org/**/*",
+        path: "https://api.example.com/**/*",
       },
-      "foobar-unreachable": {
-        action: { mode: "timeout", timeout_ms: 15000, type: "fail" },
-        method: "GET",
-        path: "http://www.foobar.fr/**/*",
-      },
-      "google-put-post-500": {
+      "shop-put-post-500": {
         action: { status: 500 },
         method: ["PUT", "POST"],
-        path: ["http://www.google.com/**/*", "http://www.google.fr/**/*"],
+        path: ["http://www.example.com/**/*", "http://shop.example.com/**/*"],
       },
       // Throttle with a named profile (edge|slow-3g|fast-3g|4g) or custom
       // knobs: {throttle: {latency_ms: 2000, jitter_ms: 500, bandwidth_kbps: 64}}
       "slow-cdn": {
         action: { throttle: "slow-3g", type: "passthrough" },
-        path: "https://cdn.example.net/**/*",
+        path: "https://cdn.example.com/**/*",
       },
     },
 
@@ -139,7 +139,7 @@ function sampleConfig(): RawConfig {
     profiles: {
       "api-errors": { rules: ["api-500", "flaky-then-ok"] },
       everything: { rules: "*" },
-      offline: { rules: ["foobar-unreachable"] },
+      offline: { rules: ["down-unreachable"] },
     },
 
     // Switching profiles = editing this one field; the running proxy

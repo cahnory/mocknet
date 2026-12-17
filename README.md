@@ -81,7 +81,7 @@ map a **profile name** to an ordered list of rule names, and
   // optional: pin the real IP (and port) for a hostname; also lets you
   // target hosts that don't really exist. Keys are TARGET hosts, i.e.
   // after any rewrite below.
-  "upstream": { "example.test": "10.0.0.5", "other.test": "127.0.0.1:9000" },
+  "upstream": { "example.com": "10.0.0.5", "api.example.com": "127.0.0.1:9000" },
 
   // optional: transparent host rewrite. Every request to an original host
   // is forwarded to its target — SNI and Host header rewritten, path
@@ -89,25 +89,25 @@ map a **profile name** to an ordered list of rule names, and
   // against the ORIGINAL url, so rules scoped to the original host never
   // affect direct traffic to the target. Rewrite keys are hijacked in
   // /etc/hosts like rule hosts. The target may carry a port.
-  "rewrite": { "local-app.example.test": "app.example.test" },
+  "rewrite": { "dev.example.com": "app.example.com" },
 
   "rules": {
     "api-500": {
-      "path": ["http://www.someserver.com/api/**/*"],
+      "path": ["http://www.example.com/api/**/*"],
       "action": { "type": "respond", "status": 500, "json": { "error": "injected" } },
     },
-    "google-put-post": {
-      "path": ["http://www.google.com/**/*", "http://www.google.fr/**/*"],
+    "shop-put-post": {
+      "path": ["http://www.example.com/**/*", "http://shop.example.com/**/*"],
       "method": ["PUT", "POST"],
       "action": { "status": 503, "retry_after": 30 },
     },
     "unreachable": {
-      "path": "https://www.foobar.fr/**/*",
+      "path": "https://down.example.com/**/*",
       "method": "GET",
       "action": { "type": "fail", "mode": "timeout", "timeout_ms": 30000 },
     },
     "slow-cdn": {
-      "path": "https://cdn.example.net/**/*",
+      "path": "https://cdn.example.com/**/*",
       "action": {
         "type": "passthrough",
         // named network profile, or custom knobs:
@@ -117,7 +117,7 @@ map a **profile name** to an ordered list of rule names, and
       },
     },
     "flaky-then-ok": {
-      "path": "https://api.example.org/v2/payments",
+      "path": "https://api.example.com/v2/payments",
       "method": "POST",
       "sequence": [
         { "type": "fail", "mode": "timeout" },
